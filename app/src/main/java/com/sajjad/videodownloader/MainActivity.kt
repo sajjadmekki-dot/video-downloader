@@ -26,7 +26,12 @@ import com.google.android.material.textfield.TextInputEditText
 import com.yausername.ffmpeg.FFmpeg
 import com.yausername.youtubedl_android.YoutubeDL
 import com.yausername.youtubedl_android.YoutubeDLRequest
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
@@ -43,6 +48,8 @@ class MainActivity : AppCompatActivity() {
 
         @Volatile private var initialized = false
         private val initLock = Mutex()
+        private var updateJob: Deferred<Unit>? = null
+        private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     }
 
     private lateinit var urlInput: TextInputEditText
@@ -52,6 +59,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var pasteBtn: MaterialButton
     private lateinit var progress: LinearProgressIndicator
     private lateinit var statusText: TextView
+    private lateinit var loginBtn: MaterialButton
 
     private var job: Job? = null
 
@@ -66,6 +74,17 @@ class MainActivity : AppCompatActivity() {
         pasteBtn = findViewById(R.id.pasteBtn)
         progress = findViewById(R.id.progress)
         statusText = findViewById(R.id.statusText)
+        loginBtn = findViewById(R.id.loginBtn)
+
+        loginBtn.setOnClickListener {
+            if (LoginActivity.cookiesFile(this).exists()) {
+                LoginActivity.logout(this)
+                refreshLoginButton()
+                Toast.makeText(this, "تم تسجيل الخروج", Toast.LENGTH_SHORT).show()
+            } else {
+                startActivity(Intent(this, LoginActivity::class.java))
+            }
+        }
 
         pasteBtn.setOnClickListener { pasteFromClipboard() }
         downloadBtn.setOnClickListener { startDownload() }
@@ -84,7 +103,19 @@ class MainActivity : AppCompatActivity() {
         }
 
         handleShareIntent(intent)
-        lifecycleScope.launch { ensureInit(updateEngine = true) }
+        lifecycleScope.launch { ensureInit() }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        refreshLoginButton()
+    }
+
+    private fun refreshLoginButton() {
+        loginBtn.text = if (LoginActivity.cookiesFile(this).exists())
+            "✅ مسجل دخول (اضغط للخروج)"
+        else
+            "🔑 تسجيل دخول انستغرام / فيسبوك"
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -111,8 +142,8 @@ class MainActivity : AppCompatActivity() {
         else Toast.makeText(this, "ماكو رابط بالحافظة", Toast.LENGTH_SHORT).show()
     }
 
-    /** تهيئة المحرك (أول مرة تاخذ ثواني) + تحديث yt-dlp حتى يبقى يشتغل ويا يوتيوب */
-    private suspend fun ensureInit(updateEngine: Boolean = false) {
+    /** تهيئة المحرك (أول مرة تاخذ ثواني) + تحديث yt-dlp لآخر نسخة حتى يبقى يشتغل ويا المواقع */
+    private suspend fun ensureInit() {
         initLock.withLock {
             if (!initialized) {
                 setStatus("جاري تجهيز المحرك لأول مرة…")
@@ -121,20 +152,35 @@ class MainActivity : AppCompatActivity() {
                     FFmpeg.getInstance().init(applicationContext)
                 }
                 initialized = true
-                setStatus("جاهز ✅")
             }
-        }
-        if (updateEngine) {
-            withContext(Dispatchers.IO) {
-                try {
-                    YoutubeDL.getInstance()
-                        .updateYoutubeDL(applicationContext, YoutubeDL.UpdateChannel.STABLE)
-                } catch (_: Exception) {
-                    // بدون انترنت أو فشل التحديث: نكمل بالنسخة الموجودة
+            if (updateJob == null) {
+                val ctx = applicationContext
+                updateJob = appScope.async {
+                    try {
+                        YoutubeDL.getInstance()
+                            .updateYoutubeDL(ctx, YoutubeDL.UpdateChannel.STABLE)
+                    } catch (_: Exception) {
+                        // بدون انترنت أو فشل التحديث: نكمل بالنسخة الموجودة
+                    }
+                    Unit
                 }
             }
         }
+        // ننتظر التحديث (لحد دقيقتين) قبل أول تنزيل، لأن النسخة القديمة ممكن ما تشتغل ويا انستغرام
+        if (updateJob?.isCompleted != true) {
+            setStatus("جاري تحديث محرك التنزيل…")
+            withTimeoutOrNull(120_000) { updateJob?.await() }
+        }
+        val v = withContext(Dispatchers.IO) {
+            YoutubeDL.getInstance().versionName(applicationContext)
+                ?: YoutubeDL.getInstance().version(applicationContext)
+        }
+        if (job?.isActive != true) setStatus("جاهز ✅  (yt-dlp $v)")
     }
+
+    /** نشيل الإضافات من رابط انستغرام (?igsh= , ?cnvx= …) */
+    private fun cleanUrl(url: String): String =
+        if (url.contains("instagram.com")) url.substringBefore("?") else url
 
     private fun formatArgs(position: Int): List<String> {
         val height = when (position) {
@@ -158,8 +204,8 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun startDownload() {
-        val url = urlInput.text?.toString()?.trim().orEmpty()
-        if (!URL_REGEX.matches(url)) {
+        val raw = urlInput.text?.toString()?.trim().orEmpty()
+        if (!URL_REGEX.matches(raw)) {
             Toast.makeText(this, "حط رابط صحيح", Toast.LENGTH_SHORT).show()
             return
         }
@@ -172,8 +218,11 @@ class MainActivity : AppCompatActivity() {
             try {
                 ensureInit()
                 setStatus("جاري جلب معلومات الفيديو…")
+                val url = cleanUrl(raw)
+                val cookies = LoginActivity.cookiesFile(this@MainActivity)
 
                 val request = YoutubeDLRequest(url).apply {
+                    if (cookies.exists()) addOption("--cookies", cookies.absolutePath)
                     addOption("-o", "${workDir.absolutePath}/%(title).120B [%(id)s].%(ext)s")
                     addOption("--no-playlist")
                     addOption("--no-mtime")
@@ -224,9 +273,14 @@ class MainActivity : AppCompatActivity() {
                 ) {
                     setStatus("تم الإلغاء")
                 } else {
-                    val msg = (e.message ?: e.toString()).lines()
-                        .lastOrNull { it.contains("ERROR") } ?: (e.message ?: e.toString())
-                    setStatus("❌ صار خطأ:\n${msg.take(300)}")
+                    val full = e.message ?: e.toString()
+                    val msg = full.lines().lastOrNull { it.contains("ERROR") } ?: full
+                    val needsLogin = listOf("login", "log in", "cookies", "rate-limit", "private", "not available")
+                        .any { msg.contains(it, ignoreCase = true) }
+                    val hint = if (needsLogin && !LoginActivity.cookiesFile(this@MainActivity).exists())
+                        "\n\n💡 هذا الموقع يطلب تسجيل دخول. اضغط زر «تسجيل دخول» وسجل بحسابك وبعدها جرب مرة ثانية."
+                    else ""
+                    setStatus("❌ صار خطأ:\n${msg.take(400)}$hint")
                 }
             } finally {
                 workDir.deleteRecursively()
@@ -283,6 +337,7 @@ class MainActivity : AppCompatActivity() {
     private fun setBusy(busy: Boolean) {
         downloadBtn.isEnabled = !busy
         pasteBtn.isEnabled = !busy
+        loginBtn.isEnabled = !busy
         qualitySpinner.isEnabled = !busy
         cancelBtn.visibility = if (busy) View.VISIBLE else View.GONE
         if (busy) {
