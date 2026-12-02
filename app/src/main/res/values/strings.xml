@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">منزّل الفيديوهات</string>
+    <string-array name="qualities">
+        <item>أعلى دقة متوفرة</item>
+        <item>4K (2160p)</item>
+        <item>2K (1440p)</item>
+        <item>Full HD (1080p)</item>
+        <item>HD (720p)</item>
+        <item>480p</item>
+        <item>صوت فقط (MP3)</item>
+    </string-array>
+</resources>
